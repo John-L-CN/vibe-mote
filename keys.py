@@ -510,6 +510,10 @@ class KeyTap(threading.Thread):
         self._attached_pid = None
         self._attached_at = 0.0
         self._av_hinted = False
+        # NOTE (local honesty patch 2026-10-12): 钩子挂上 ≠ 通道存在。
+        #   本机（Windows 10 LTSC 2024 / 26100）驱动走 WinRT/COM，不走 tap.js 钩的 IOCTL，
+        #   于是日志里会出现「就绪 / 已屏蔽 14 个键」的假象。这个标记用来只报一次真话。
+        self._dead_channel = False
         self.reports = 0
         self._held = set()          # 当前按住的 usage（过滤长按连发）
         self._script = None
@@ -786,13 +790,32 @@ class KeyTap(threading.Thread):
             self.ready = True
             self.note = i18n.L("运行中", "Running")
             self._emit("status", {"ready": True, "note": self.note})
-            self._log("按键映射：就绪")
+            # NOTE (local honesty patch): 「装载成功」不等于「通道可用」，别再说“就绪”。
+            self._log("按键映射：钩子已装载（≠ 可用；自检里该宿主「遥控器读」恒为 0 就说明本机驱动不走这条通道）")
         elif kind == "report":
             self._on_report(payload.get("raw") or "")
         elif kind == "block_ack":
-            self._log(f"按键映射：已屏蔽 {payload.get('count', 0)} 个键的原生动作")
+            # NOTE (local honesty patch): 清位表只是下发给了钩子，通道不可用时它什么也没屏蔽。
+            self._log(f"按键映射：已向钩子下发 {payload.get('count', 0)} 个键的清位表（仅当钩子通道可用时才真正生效）")
         elif kind == "hb":
             self._hb = payload                 # 诊断用：看这个宿主到底读到了什么
+            # NOTE (local honesty patch 2026-10-12): 挂上 60 秒后“遥控器读”仍是 0 次 ——
+            #   说明本机驱动根本不经过这条 IOCTL。这是架构层面的不兼容，
+            #   跟安装、杀软、权限、遥控器好坏都无关，直接把结论写进状态和日志。
+            try:
+                if (not self._dead_channel and int(payload.get("ioctl") or 0) == 0
+                        and self._attached_at and (time.time() - self._attached_at) > 60):
+                    self._dead_channel = True
+                    self.note = i18n.L(
+                        "本机驱动不走钩子监视的 IOCTL 通道 —— 按键映射在此系统上不可用（语音不受影响）",
+                        "This machine's driver does not use the hooked IOCTL channel — key mapping "
+                        "cannot work on this system (voice is unaffected)")
+                    self._emit("status", {"ready": self.ready, "note": self.note})
+                    self._log("按键映射：诊断结论 —— 该宿主「遥控器读」恒为 0，"
+                              "说明本机蓝牙 HID 驱动不走 frida 钩的这条 IOCTL，按键映射不可用。"
+                              "这不是安装/杀软/管理员权限的问题（详见 按键无反应_诊断报告.md）。")
+            except Exception:
+                pass
         elif kind == "error":
             self._log(f"按键映射：{payload.get('message')}")
 

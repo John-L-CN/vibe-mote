@@ -54,7 +54,10 @@ WEB = os.path.join(HERE, "web")
 CONFIG = os.path.join(HERE, "config.json")
 REQUIREMENTS = os.path.join(HERE, "requirements.txt")
 WHEELS = os.path.join(HERE, "wheels")
-LOCKS = 49741                      # 单实例锁（只在 127.0.0.1）
+LOCKS = 28787                      # 单实例锁（只在 127.0.0.1）
+# ⚠ 不要选 49152-65535（Windows 动态端口段）：装了 WSL/Hyper-V/Docker 的机器会把
+# 这段整段预留（netsh interface ipv4 show excludedportrange 能看到），bind 直接
+# WSAEADDRINUSE，程序会误判成"已有另一个实例在跑"。28787 在动态段外，安全。
 LOCK_PORT = LOCKS
 VENV = os.path.join(HERE, ".venv")
 VENV_PY = os.path.join(VENV, "Scripts", "python.exe")
@@ -2966,6 +2969,47 @@ def our_instances(procs=None):
     return sorted(set(out))
 
 
+def image_is_python(pid):
+    """这个 PID 的镜像名是不是 python/pythonw —— 用 tasklist，**不依赖 PowerShell**。"""
+    try:
+        p = subprocess.run(["tasklist", "/FI", f"PID eq {int(pid)}",
+                            "/FO", "CSV", "/NH"],
+                           capture_output=True, timeout=20,
+                           creationflags=CREATE_NO_WINDOW)
+        txt = (p.stdout or b"").decode("mbcs", "replace").lower()
+    except Exception:
+        return False
+    # 没命中时 tasklist 会回一句「信息: 没有运行的任务匹配指定标准」，里面不含 python
+    return "python" in txt
+
+
+def our_instances_by_ready(port):
+    """PowerShell 用不了时的兜底「认人」：靠 _ready.txt 里的 (端口, PID)。
+
+    背景（真机踩坑）：接管逻辑原来只认「命令行里带本目录 app.py」的进程，而那一步
+    要起 PowerShell（Get-CimInstance Win32_Process）。可 PowerShell 在**受限环境**
+    下会被策略/白名单拦掉 —— 于是 `ours` 为空，**自己人被判成「另一个程序」**，
+    接管拒绝执行；而旧实例 2.5 秒后照常 os._exit(0) → 用户点一次「重启」就变成
+    **什么都没在跑**（界面上只看到"重启后打不开"）。
+
+    _ready.txt 由本目录的客户端在启动时写出（内容：端口 + pid），只可能是我们的。
+    但它是**可能过期的文件**，所以三重核对后才认：
+      ① 文件里的端口 == 当前界面端口
+      ② 那个 PID **此刻确实占着**这个端口
+      ③ 那个 PID 的镜像名是 python/pythonw
+    三条同时成立 → 是我们自己的旧实例（PID 被系统回收也不会误伤别人）。
+    """
+    try:
+        with open(READY, encoding="utf-8", errors="replace") as f:
+            lines = [ln.strip() for ln in f.read().splitlines() if ln.strip()]
+        rport, rpid = int(lines[0]), int(lines[1])
+    except (OSError, ValueError, IndexError):
+        return []
+    if rport != int(port) or rpid not in set(port_owners(port)):
+        return []
+    return [rpid] if image_is_python(rpid) else []
+
+
 def take_lock():
     s = socket.socket()
     try:
@@ -3048,7 +3092,9 @@ def main():
         #   ② 端口被**别的程序**占着时不能杀 —— 那不是我们的客户端。说清楚再退出。
         procs = python_processes()
         owners = set(port_owners(port))
-        ours = set(our_instances(procs))
+        # 认人两条路取并集：① 命令行里带本目录 app.py（首选）② _ready.txt 兜底
+        # （PowerShell 被策略拦掉时，①会空手而归，②能救回「重启」这条路，见其注释）
+        ours = set(our_instances(procs)) | set(our_instances_by_ready(port))
         foreign = owners - ours
         if foreign:
             detail = "、".join(f"PID {p}" for p in sorted(foreign))
